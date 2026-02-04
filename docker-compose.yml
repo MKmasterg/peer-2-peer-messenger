@@ -5,6 +5,77 @@ services:
       - "6379:6379"
     volumes:
       - redis_data:/data
+    networks:
+      - p2p-network
+
+  stun-server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      - redis
+    networks:
+      - p2p-network
+
+  peer1:
+    build:
+      context: .
+      dockerfile: client/Dockerfile
+    stdin_open: true 
+    tty: true        
+    environment:
+      - SERVER_URL=http://stun-server:8000
+      - BIND_IP=0.0.0.0
+      - ADVERTISED_IP=peer1
+      - PEER_USERNAME=Saleh
+      - PEER_PORT=5000
+    networks:
+      - p2p-network
+    depends_on:
+      - stun-server
+
+  peer2:
+    build:
+      context: .
+      dockerfile: client/Dockerfile
+    stdin_open: true 
+    tty: true
+    environment:
+      - SERVER_URL=http://stun-server:8000
+      - BIND_IP=0.0.0.0
+      - ADVERTISED_IP=peer2
+      - PEER_USERNAME=Amir
+      - PEER_PORT=5000
+    networks:
+      - p2p-network
+    depends_on:
+      - stun-server
+
+  peer3:
+    build:
+      context: .
+      dockerfile: client/Dockerfile
+    stdin_open: true 
+    tty: true
+    environment:
+      - SERVER_URL=http://stun-server:8000
+      - BIND_IP=0.0.0.0
+      - ADVERTISED_IP=peer3
+      - PEER_USERNAME=Younes
+      - PEER_PORT=5000
+    networks:
+      - p2p-network
+    depends_on:
+      - stun-server
 
 volumes:
   redis_data:
+
+networks:
+  p2p-network:
+    driver: bridge
