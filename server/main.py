@@ -34,6 +34,10 @@ def register_peer(peer: PeerRegister):
     if not r:
         raise HTTPException(status_code=500, detail="Database not available")
 
+    # Check if username already exists
+    if r.exists(f"peer:{peer.username}"):
+        raise HTTPException(status_code=400, detail="Username already registered")
+
     # Store peer data
     peer_data = peer.model_dump()
     
