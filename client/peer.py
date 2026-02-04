@@ -2,15 +2,17 @@ import socket
 import threading
 import requests
 import sys
+import os
 
 # STUN Server Configuration
-SERVER_URL = "http://127.0.0.1:8000"
+SERVER_URL = os.getenv("SERVER_URL", "http://127.0.0.1:8000")
 
 class P2PChat:
     def __init__(self):
         self.username = ""
-        self.ip = "127.0.0.1"
-        self.port = 0
+        self.bind_ip = os.getenv("BIND_IP", "127.0.0.1")
+        self.advertised_ip = os.getenv("ADVERTISED_IP", self.bind_ip)
+        self.port = int(os.getenv("PEER_PORT", 0))
         self.server_socket = None
         self.running = True
         
@@ -19,20 +21,27 @@ class P2PChat:
         # Reverse lookup for incoming connections where we might not know username immediately
         # stored as {socket: username}
         self.active_sockets = {}
+        # Lock for thread-safe connection management
+        self.connection_lock = threading.Lock()
 
     def start(self):
         """Initialize the application, get user details, and register."""
         print("=== P2P Chat Client ===")
-        self.username = input("Enter your username: ").strip()
+        # Allow pre-setting username via env for testing
+        if not self.username:
+            self.username = os.getenv("PEER_USERNAME", "")
+            
+        if not self.username:
+            self.username = input("Enter your username: ").strip()
         
         # Determine a free port or ask user
         # 0 allows OS to pick a free port
         self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server_socket.bind((self.ip, 0))
+        self.server_socket.bind((self.bind_ip, self.port))
         self.server_socket.listen(5)
         self.port = self.server_socket.getsockname()[1]
         
-        print(f"Listening on {self.ip}:{self.port}")
+        print(f"Listening on {self.bind_ip}:{self.port} (Advertised: {self.advertised_ip})")
         
         if self.register_with_server():
             # Start the listener thread for incoming connections
@@ -50,7 +59,7 @@ class P2PChat:
         try:
             payload = {
                 "username": self.username,
-                "ip": self.ip,
+                "ip": self.advertised_ip,
                 "port": self.port
             }
             response = requests.post(f"{SERVER_URL}/register", json=payload)
@@ -86,11 +95,22 @@ class P2PChat:
             data = client_sock.recv(1024).decode('utf-8')
             if data.startswith("HELLO:"):
                 peer_username = data.split(":")[1]
-                self.active_connections[peer_username] = client_sock
-                self.active_sockets[client_sock] = peer_username
+                
+                with self.connection_lock:
+                    # Check if we already have a connection to this peer
+                    if peer_username in self.active_connections:
+                        print(f"\n[!] Already connected to {peer_username}, rejecting duplicate")
+                        client_sock.close()
+                        return
+                    
+                    self.active_connections[peer_username] = client_sock
+                    self.active_sockets[client_sock] = peer_username
+                
+                # Send acknowledgment back
+                client_sock.send(f"ACK:{self.username}".encode('utf-8'))
                 print(f"\n[+] Connected with {peer_username}")
             else:
-                print("\n[!] Handshake failed with incoming connection")
+                print(f"\n[!] Handshake failed with incoming connection (got: {data[:50]})")
                 client_sock.close()
                 return
 
@@ -108,12 +128,32 @@ class P2PChat:
             print(f"\n[-] Connection lost with {peer_username}")
             self.cleanup_connection(peer_username, client_sock)
 
+    def listen_to_peer(self, sock, peer_username):
+        """Listen for messages from an outgoing connection (no handshake needed)."""
+        try:
+            while self.running:
+                msg = sock.recv(1024).decode('utf-8')
+                if not msg:
+                    break
+                print(f"\n[{peer_username}]: {msg}")
+        except ConnectionResetError:
+            pass
+        except Exception as e:
+            if self.running:
+                print(f"\n[!] Error with connection to {peer_username}: {e}")
+        finally:
+            print(f"\n[-] Connection lost with {peer_username}")
+            self.cleanup_connection(peer_username, sock)
+
     def cleanup_connection(self, username, sock):
         """Clean up resources when a connection is closed."""
-        if username and username in self.active_connections:
-            del self.active_connections[username]
-        if sock and sock in self.active_sockets:
-            del self.active_sockets[sock]
+        with self.connection_lock:
+            if username and username in self.active_connections:
+                # Only delete if it's the same socket (avoid deleting a newer connection)
+                if self.active_connections.get(username) is sock:
+                    del self.active_connections[username]
+            if sock and sock in self.active_sockets:
+                del self.active_sockets[sock]
         try:
             sock.close()
         except:
@@ -143,17 +183,43 @@ class P2PChat:
             # 2. Connect via TCP
             print(f"Connecting to {target_username} at {target_ip}:{target_port}...")
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.connect((target_ip, target_port))
+            try:
+                sock.connect((target_ip, target_port))
+            except socket.gaierror:
+                print(f"Connection failed: Unable to resolve hostname '{target_ip}'.")
+                print("Hint: If running in Docker, ensure you started the peer with '--use-aliases'.")
+                return
 
             # 3. Send Handshake
             sock.send(f"HELLO:{self.username}".encode('utf-8'))
-
-            # 4. Store connection
-            self.active_connections[target_username] = sock
-            self.active_sockets[sock] = target_username
             
-            # 5. Start listening for replies
-            threading.Thread(target=self.handle_peer_connection, args=(sock,), daemon=True).start()
+            # 4. Wait for ACK
+            sock.settimeout(5.0)
+            try:
+                ack = sock.recv(1024).decode('utf-8')
+                if not ack.startswith("ACK:"):
+                    print(f"Handshake failed: expected ACK, got: {ack[:50]}")
+                    sock.close()
+                    return
+            except socket.timeout:
+                print("Connection timed out waiting for acknowledgment.")
+                sock.close()
+                return
+            finally:
+                sock.settimeout(None)
+
+            # 5. Store connection
+            with self.connection_lock:
+                if target_username in self.active_connections:
+                    print(f"Already connected to {target_username}.")
+                    sock.close()
+                    return
+                self.active_connections[target_username] = sock
+                self.active_sockets[sock] = target_username
+            
+            # 6. Start listening for replies
+            threading.Thread(target=self.listen_to_peer, args=(sock, target_username), daemon=True).start()
+            print(f"[+] Connected with {target_username}")
             
         except requests.exceptions.RequestException:
             print("Error contacting STUN server.")
